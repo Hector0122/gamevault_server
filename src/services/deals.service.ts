@@ -61,11 +61,15 @@ async function itadFetch<T>(
   }
 }
 
-async function searchGame(title: string): Promise<ITADGameSearchResult | null> {
+// undefined = la llamada falló (no se cachea); null = ITAD no lo conoce.
+async function searchGame(
+  title: string
+): Promise<ITADGameSearchResult | null | undefined> {
   const data = await itadFetch<ITADGameSearchResult[]>(
     `https://api.isthereanydeal.com/games/search/v1?title=${encodeURIComponent(title)}`
   );
-  if (!data || data.length === 0) return null;
+  if (!data) return undefined;
+  if (data.length === 0) return null;
 
   // Try exact match first
   const exact = data.find((g) => g.title.toLowerCase() === title.toLowerCase());
@@ -90,19 +94,35 @@ async function getPrices(
   return result;
 }
 
+// shortcut: caché en memoria del proceso (se pierde al reiniciar). Basta con
+// una sola instancia en Railway; si se escala a varias, guardarlo en la BD.
+const itadIdCache = new Map<string, string | null>();
+const SEARCH_BATCH_SIZE = 5;
+
+async function findItadId(title: string): Promise<string | null> {
+  const key = title.toLowerCase();
+  if (itadIdCache.has(key)) return itadIdCache.get(key)!;
+  const result = await searchGame(title);
+  if (result === undefined) return null;
+  const id = result?.id ?? null;
+  itadIdCache.set(key, id);
+  return id;
+}
+
 export async function checkDeals(titles: string[]): Promise<DealInfo[]> {
   if (!API_KEY) {
     throw new Error("ISTHEREANYDEAL_API_KEY no configurada");
   }
 
-  // Step 1: Search each game to get ITAD game IDs (parallel)
-  const searchResults = await Promise.all(
-    titles.map(async (title) => {
-      const result = await searchGame(title);
-      await sleep(100);
-      return { title, gameId: result?.id ?? null };
-    })
-  );
+  // Step 1: ITAD id de cada juego, en tandas pequeñas para no disparar
+  // cien requests a la vez (ITAD limita y devolvía precios vacíos).
+  const searchResults: { title: string; gameId: string | null }[] = [];
+  for (let i = 0; i < titles.length; i += SEARCH_BATCH_SIZE) {
+    const batch = titles.slice(i, i + SEARCH_BATCH_SIZE);
+    const ids = await Promise.all(batch.map(findItadId));
+    batch.forEach((title, j) => searchResults.push({ title, gameId: ids[j] }));
+    if (i + SEARCH_BATCH_SIZE < titles.length) await sleep(200);
+  }
 
   const validEntries = searchResults.filter(
     (r): r is { title: string; gameId: string } => r.gameId !== null

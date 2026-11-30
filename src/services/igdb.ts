@@ -64,9 +64,15 @@ async function igdbFetch<T>(endpoint: string, body: string): Promise<T> {
 // comunes como "zelda" devolvían un array vacío.
 const MAIN_GAME_CATEGORIES = '0,4,8,9,10,11';
 
+// El texto del usuario va dentro de comillas en Apicalypse: sin escapar, una
+// comilla rompe la consulta (500) o permite reescribirla.
+export function escapeApicalypse(text: string): string {
+  return text.replace(/["\\]/g, (c) => `\\${c}`);
+}
+
 export async function searchGames(query: string, offset = 0): Promise<IGDBGame[]> {
   const games = await igdbFetch<IGDBGame[]>('games', `
-    search "${query}";
+    search "${escapeApicalypse(query)}";
     fields name,summary,cover.url,first_release_date,platforms.name,genres.name;
     where category = (${MAIN_GAME_CATEGORIES}) | category = null;
     limit 20;
@@ -93,7 +99,7 @@ export async function searchGameByTitle(title: string): Promise<{ coverUrl: stri
   try {
     const searchTitle = async (q: string) => {
       const games = await igdbFetch<IGDBGame[]>('games', `
-        search "${q}";
+        search "${escapeApicalypse(q)}";
         fields name,cover.url,genres.name;
         limit 10;
       `);

@@ -16,11 +16,3 @@ export interface IGDBGame {
   genres?: { name: string }[];
   time_to_beat?: IGDBTimeToBeat | null;
 }
-
-export interface SearchQuery {
-  q: string;
-}
-
-export interface UpdateStatusBody {
-  status: "WISHLIST" | "OWNED" | "PLAYING" | "COMPLETED" | "DROPPED";
-}

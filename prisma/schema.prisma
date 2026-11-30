@@ -25,11 +25,25 @@ model User {
   id               String     @id @default(cuid())
   email            String     @unique
   password         String
-  refreshTokenHash String?
   createdAt        DateTime   @default(now())
   updatedAt        DateTime   @updatedAt
 
-  userGames UserGame[]
+  userGames     UserGame[]
+  refreshTokens RefreshToken[]
+}
+
+// Una fila por dispositivo con sesión: iniciar sesión en otro dispositivo ya
+// no invalida la sesión de los demás.
+model RefreshToken {
+  id        String   @id @default(cuid())
+  userId    String
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
 }
 
 model Game {
@@ -38,7 +52,7 @@ model Game {
   title               String
   description         String
   coverUrl            String
-  releaseDate         DateTime
+  releaseDate         DateTime?
   platforms           String[]
   genres              String[]
   timeToBeatHastly     Int?
