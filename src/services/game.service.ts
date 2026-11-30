@@ -32,7 +32,7 @@ export async function addGameToCollection(externalId: number) {
         : "",
       releaseDate: igdbGame.first_release_date
         ? new Date(igdbGame.first_release_date * 1000)
-        : new Date(0),
+        : null,
       platforms: igdbGame.platforms?.map((p) => p.name) ?? [],
       genres: igdbGame.genres?.map((g) => g.name) ?? [],
       timeToBeatHastly: ttb?.hastily ? Math.round(ttb.hastily / 60) : null,
@@ -44,70 +44,68 @@ export async function addGameToCollection(externalId: number) {
   });
 }
 
-export async function getUserGames(
-  userId: string,
-  options?: {
-    page?: number;
-    limit?: number;
-    search?: string;
-    status?: GameStatus;
-    platform?: string;
-    genre?: string;
-    sort?: "recent" | "title" | "hours" | "rating";
-  }
-) {
-  const page = options?.page ?? 1;
-  const limit = options?.limit ?? 50;
-  const skip = (page - 1) * limit;
+export type LibraryFilters = {
+  search?: string;
+  status?: GameStatus;
+  platform?: string;
+  genre?: string;
+  sort?: "recent" | "title" | "hours" | "rating";
+};
 
+// `\`, `%` y `_` son comodines de LIKE: sin escaparlos, buscar "100%" o
+// "_" trae juegos que no coinciden.
+export function escapeLike(text: string): string {
+  return text.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
+// Misma consulta para la lista paginada y para el Excel, así el export
+// siempre coincide con lo que se ve en pantalla.
+async function buildLibraryQuery(userId: string, options: LibraryFilters = {}) {
   const gameFilter: Prisma.GameWhereInput = {};
 
-  if (options?.search) {
-    const searchPattern = `%${options.search}%`;
+  if (options.search) {
+    const searchPattern = `%${escapeLike(options.search)}%`;
     const matchingGames = await prisma.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM "Game"
-      WHERE unaccent(title) ILIKE unaccent(${searchPattern})
+      SELECT g.id FROM "Game" g
+      JOIN "UserGame" ug ON ug."gameId" = g.id
+      WHERE ug."userId" = ${userId}
+        AND unaccent(g.title) ILIKE unaccent(${searchPattern})
     `;
-    gameFilter.id = { in: matchingGames.map(g => g.id) };
+    gameFilter.id = { in: matchingGames.map((g) => g.id) };
   }
-
-  if (options?.platform) {
-    gameFilter.platforms = { has: options.platform };
-  }
-
-  if (options?.genre) {
-    gameFilter.genres = { has: options.genre };
-  }
+  if (options.platform) gameFilter.platforms = { has: options.platform };
+  if (options.genre) gameFilter.genres = { has: options.genre };
 
   const where: Prisma.UserGameWhereInput = { userId };
-  if (options?.status) {
-    where.status = options.status;
-  }
-  if (Object.keys(gameFilter).length > 0) {
-    where.game = gameFilter;
-  }
+  if (options.status) where.status = options.status;
+  if (Object.keys(gameFilter).length > 0) where.game = gameFilter;
 
-  let orderBy: Prisma.UserGameOrderByWithRelationInput;
-  switch (options?.sort) {
-    case 'title':
-      orderBy = { game: { title: 'asc' } };
-      break;
-    case 'hours':
-      orderBy = { hoursPlayed: 'desc' };
-      break;
-    case 'rating':
-      orderBy = { rating: 'desc' };
-      break;
-    default:
-      orderBy = { updatedAt: 'desc' };
-  }
+  const orderBy: Prisma.UserGameOrderByWithRelationInput =
+    options.sort === "title"
+      ? { game: { title: "asc" } }
+      : options.sort === "hours"
+        ? { hoursPlayed: { sort: "desc", nulls: "last" } }
+        : options.sort === "rating"
+          ? { rating: { sort: "desc", nulls: "last" } }
+          : { updatedAt: "desc" };
+
+  return { where, orderBy };
+}
+
+export async function getUserGames(
+  userId: string,
+  options: LibraryFilters & { page?: number; limit?: number } = {}
+) {
+  const page = options.page ?? 1;
+  const limit = options.limit ?? 50;
+  const { where, orderBy } = await buildLibraryQuery(userId, options);
 
   const [games, total] = await Promise.all([
     prisma.userGame.findMany({
       where,
       include: { game: true },
       orderBy,
-      skip,
+      skip: (page - 1) * limit,
       take: limit,
     }),
     prisma.userGame.count({ where }),
@@ -116,23 +114,40 @@ export async function getUserGames(
   return { games, total, page, limit };
 }
 
+// Solo cambia el estado: horas, notas, rating y prioridad se conservan.
+// (Antes se borraba la fila y se creaba otra vacía.)
 export async function updateGameStatus(
   userId: string,
   gameId: string,
   status: GameStatus
 ) {
-  await prisma.$transaction([
-    prisma.userGame.deleteMany({ where: { userId, gameId } }),
-    prisma.userGame.create({
+  const now = new Date();
+  const existing = await prisma.userGame.findUnique({
+    where: { userId_gameId: { userId, gameId } }
+  });
+
+  if (!existing) {
+    await prisma.userGame.create({
       data: {
         userId,
         gameId,
         status,
-        startedAt: status === "PLAYING" ? new Date() : undefined,
-        completedAt: status === "COMPLETED" ? new Date() : undefined
+        startedAt: status === "PLAYING" ? now : undefined,
+        completedAt: status === "COMPLETED" ? now : undefined
       }
-    })
-  ]);
+    });
+    return;
+  }
+  if (existing.status === status) return;
+
+  await prisma.userGame.update({
+    where: { id: existing.id },
+    data: {
+      status,
+      startedAt: existing.startedAt ?? (status === "PLAYING" ? now : undefined),
+      completedAt: status === "COMPLETED" ? now : undefined
+    }
+  });
 }
 
 export async function updateGameHours(
@@ -215,70 +230,9 @@ export async function getDashboard(userId: string) {
   };
 }
 
-export async function exportUserGames(
-  userId: string,
-  options?: {
-    search?: string;
-    status?: GameStatus;
-    platform?: string;
-    genre?: string;
-    sort?: "recent" | "title" | "hours" | "rating";
-  }
-) {
-  const gameFilter: Prisma.GameWhereInput = {};
-
-  if (options?.search) {
-    const searchPattern = `%${options.search}%`;
-    const matchingGames = await prisma.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM "Game"
-      WHERE unaccent(title) ILIKE unaccent(${searchPattern})
-    `;
-    gameFilter.id = { in: matchingGames.map(g => g.id) };
-  }
-  if (options?.platform) {
-    gameFilter.platforms = { has: options.platform };
-  }
-  if (options?.genre) {
-    gameFilter.genres = { has: options.genre };
-  }
-
-  const where: Prisma.UserGameWhereInput = { userId };
-  if (options?.status) where.status = options.status;
-  if (Object.keys(gameFilter).length > 0) {
-    where.game = gameFilter;
-  }
-
-  let orderBy: Prisma.UserGameOrderByWithRelationInput;
-  switch (options?.sort) {
-    case "title":
-      orderBy = { game: { title: "asc" } };
-      break;
-    case "hours":
-      orderBy = { hoursPlayed: "desc" };
-      break;
-    case "rating":
-      orderBy = { rating: "desc" };
-      break;
-    default:
-      orderBy = { updatedAt: "desc" };
-  }
-
-  return prisma.userGame.findMany({
-    where,
-    include: { game: true },
-    orderBy
-  });
-}
-
-export async function findGamesByTitles(titles: string[]) {
-  if (titles.length === 0) return [];
-  return prisma.game.findMany({
-    where: {
-      OR: titles.map((title) => ({
-        title: { equals: title, mode: "insensitive" }
-      }))
-    }
-  });
+export async function exportUserGames(userId: string, options?: LibraryFilters) {
+  const { where, orderBy } = await buildLibraryQuery(userId, options);
+  return prisma.userGame.findMany({ where, include: { game: true }, orderBy });
 }
 
 export async function getAllUserGameTitles(userId: string): Promise<string[]> {

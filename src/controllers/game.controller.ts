@@ -1,10 +1,30 @@
 import { type Request, type Response, type NextFunction } from "express";
-import { GameStatus, type Priority } from "@prisma/client";
+import { GameStatus, type Prisma, type Priority } from "@prisma/client";
+import { z } from "zod";
 import * as gameService from "../services/game.service.js";
 import type { AuthRequest } from "../middleware/auth.js";
 import { isAllowedImageUrl } from "../utils/url.js";
 
 const MAX_PAGE_LIMIT = 100;
+
+const libraryQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).catch(1),
+  limit: z.coerce.number().int().min(1).max(MAX_PAGE_LIMIT).catch(50),
+  search: z.string().optional(),
+  status: z.enum(GameStatus).optional(),
+  platform: z.string().optional(),
+  genre: z.string().optional(),
+  sort: z.enum(["recent", "title", "hours", "rating"]).optional()
+});
+
+function parseLibraryQuery(req: Request, res: Response) {
+  const parsed = libraryQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Filtros inválidos" });
+    return null;
+  }
+  return parsed.data;
+}
 
 export async function search(
   req: AuthRequest,
@@ -12,9 +32,9 @@ export async function search(
   next: NextFunction
 ) {
   try {
-    const query = req.query.q as string;
-    const offset = parseInt(req.query.offset as string) || 0;
-    if (!query || query.trim().length === 0) {
+    const query = req.query.q;
+    const offset = Math.max(parseInt(req.query.offset as string) || 0, 0);
+    if (typeof query !== "string" || query.trim().length === 0) {
       res.status(400).json({ error: 'Query parameter "q" is required' });
       return;
     }
@@ -32,7 +52,7 @@ export async function addGame(
 ) {
   try {
     const { externalId } = req.body;
-    if (!externalId) {
+    if (!Number.isInteger(externalId) || externalId <= 0) {
       res.status(400).json({ error: "externalId is required" });
       return;
     }
@@ -49,26 +69,9 @@ export async function listGames(
   next: NextFunction
 ) {
   try {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = Math.min(
-      parseInt(req.query.limit as string) || 50,
-      MAX_PAGE_LIMIT
-    );
-    const search = req.query.search as string | undefined;
-    const status = req.query.status as GameStatus | undefined;
-    const platform = req.query.platform as string | undefined;
-    const genre = req.query.genre as string | undefined;
-    const sort = req.query.sort as 'recent' | 'title' | 'hours' | 'rating' | undefined;
-
-    const result = await gameService.getUserGames(req.userId!, {
-      page,
-      limit,
-      search,
-      status,
-      platform,
-      genre,
-      sort
-    });
+    const filters = parseLibraryQuery(req, res);
+    if (!filters) return;
+    const result = await gameService.getUserGames(req.userId!, filters);
     res.json(result);
   } catch (err) {
     next(err);
@@ -253,19 +256,9 @@ export async function exportGames(
   next: NextFunction
 ) {
   try {
-    const search = req.query.search as string | undefined;
-    const status = req.query.status as GameStatus | undefined;
-    const platform = req.query.platform as string | undefined;
-    const genre = req.query.genre as string | undefined;
-    const sort = req.query.sort as 'recent' | 'title' | 'hours' | 'rating' | undefined;
-
-    const games = await gameService.exportUserGames(req.userId!, {
-      search,
-      status,
-      platform,
-      genre,
-      sort
-    });
+    const filters = parseLibraryQuery(req, res);
+    if (!filters) return;
+    const games = await gameService.exportUserGames(req.userId!, filters);
 
     const ExcelJS = (await import("exceljs")).default;
     const workbook = new ExcelJS.Workbook();
@@ -321,13 +314,38 @@ export async function exportGames(
   }
 }
 
-const RECOMMENDATION_TTL_MS = 86400000;
+const RECOMMENDATION_TTL_MS = 24 * 60 * 60 * 1000;
+// Si el server se reinicia a media generación, "pending" se queda huérfano.
+// Pasado este tiempo se considera muerto y se vuelve a generar.
+const PENDING_TTL_MS = 2 * 60 * 1000;
 
 type RecommendationCacheData = {
   status: "pending" | "ready" | "error";
   recommendations: unknown[];
   message?: string;
 };
+
+// "error" nunca se sirve desde caché: así "Actualizar" reintenta de verdad
+// en vez de mostrar el mismo error por 24 h.
+export function isRecommendationCacheFresh(
+  status: RecommendationCacheData["status"],
+  createdAt: Date,
+  now = Date.now()
+): boolean {
+  const age = now - createdAt.getTime();
+  if (status === "ready") return age < RECOMMENDATION_TTL_MS;
+  if (status === "pending") return age < PENDING_TTL_MS;
+  return false;
+}
+
+function saveRecommendationCache(userId: string, cache: RecommendationCacheData) {
+  const data = cache as unknown as Prisma.InputJsonObject;
+  return gameService.prisma.recommendationCache.upsert({
+    where: { userId },
+    update: { data, createdAt: new Date() },
+    create: { userId, data }
+  });
+}
 
 // El pipeline completo (Groq -> IGDB en tandas con sleeps -> ITAD) puede
 // tardar varios segundos y encadena tres APIs externas. Antes se corría
@@ -370,24 +388,10 @@ async function generateRecommendationsInBackground(userId: string) {
     );
 
     if (recommendedTitles.length === 0) {
-      await gameService.prisma.recommendationCache.upsert({
-        where: { userId },
-        update: {
-          data: {
-            status: "ready",
-            recommendations: [],
-            message: "No se pudieron generar recomendaciones nuevas"
-          },
-          createdAt: new Date()
-        },
-        create: {
-          userId,
-          data: {
-            status: "ready",
-            recommendations: [],
-            message: "No se pudieron generar recomendaciones nuevas"
-          }
-        }
+      await saveRecommendationCache(userId, {
+        status: "ready",
+        recommendations: [],
+        message: "No se pudieron generar recomendaciones nuevas"
       });
       return;
     }
@@ -442,36 +446,14 @@ async function generateRecommendationsInBackground(userId: string) {
       };
     });
 
-    await gameService.prisma.recommendationCache.upsert({
-      where: { userId },
-      update: {
-        data: { status: "ready", recommendations },
-        createdAt: new Date()
-      },
-      create: { userId, data: { status: "ready", recommendations } }
-    });
+    await saveRecommendationCache(userId, { status: "ready", recommendations });
   } catch (err) {
     console.error("[deals] background generation failed:", err);
-    await gameService.prisma.recommendationCache
-      .upsert({
-        where: { userId },
-        update: {
-          data: {
-            status: "error",
-            recommendations: [],
-            message: "No se pudieron generar recomendaciones. Intenta de nuevo."
-          },
-          createdAt: new Date()
-        },
-        create: {
-          userId,
-          data: {
-            status: "error",
-            recommendations: [],
-            message: "No se pudieron generar recomendaciones. Intenta de nuevo."
-          }
-        }
-      })
+    await saveRecommendationCache(userId, {
+      status: "error",
+      recommendations: [],
+      message: "No se pudieron generar recomendaciones. Intenta de nuevo."
+    })
       .catch(() => {});
   }
 }
@@ -487,17 +469,10 @@ export async function getDeals(
     const cached = await gameService.prisma.recommendationCache.findUnique({
       where: { userId }
     });
-    const isFresh =
-      !!cached && Date.now() - cached.createdAt.getTime() < RECOMMENDATION_TTL_MS;
-
-    if (isFresh) {
-      const data = cached!.data as RecommendationCacheData;
-      if (data.status === "ready" || data.status === "error") {
-        res.json(data);
-        return;
-      }
-      if (data.status === "pending") {
-        res.status(202).json({ status: "pending", recommendations: [] });
+    if (cached) {
+      const data = cached.data as RecommendationCacheData;
+      if (isRecommendationCacheFresh(data.status, cached.createdAt)) {
+        res.status(data.status === "pending" ? 202 : 200).json(data);
         return;
       }
     }
@@ -515,14 +490,7 @@ export async function getDeals(
     // Marca el cache como "pending" antes de responder, así una segunda
     // llamada concurrente (p. ej. el usuario abre la pantalla dos veces)
     // ve el estado pendiente en vez de disparar el pipeline dos veces.
-    await gameService.prisma.recommendationCache.upsert({
-      where: { userId },
-      update: {
-        data: { status: "pending", recommendations: [] },
-        createdAt: new Date()
-      },
-      create: { userId, data: { status: "pending", recommendations: [] } }
-    });
+    await saveRecommendationCache(userId, { status: "pending", recommendations: [] });
 
     res.status(202).json({ status: "pending", recommendations: [] });
 

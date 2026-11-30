@@ -183,8 +183,12 @@ Devuelve SOLO un array JSON de exactamente 12 strings, ordenado del que más cre
   }
 
   try {
-    const titles: string[] = JSON.parse(jsonMatch[0]);
-    return titles.slice(0, 12);
+    const parsed: unknown = JSON.parse(jsonMatch[0]);
+    if (!Array.isArray(parsed)) return [];
+    // El modelo a veces mete objetos o números; solo sirven títulos de texto.
+    return parsed
+      .filter((t): t is string => typeof t === "string" && t.trim() !== "")
+      .slice(0, 12);
   } catch {
     console.warn("Failed to parse Groq response as JSON:", content);
     return [];
